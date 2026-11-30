@@ -322,25 +322,21 @@ class VarserverClient:
         model = f"PV Supervisor {model_raw}"
         hw_ver = f"{model_raw} {hw_rev}" if hw_rev else model_raw
 
-        try:
-            uptime_val = str(int(float(info.get("/sys/info/uptime", "0"))))
-        except (ValueError, TypeError):
-            uptime_val = "0"
-
-        try:
-            cpu_val = str(float(info.get("/sys/info/cpu_usage", "0")) / 100.0)
-        except (ValueError, TypeError):
-            cpu_val = "0"
-
-        try:
-            ram_val = str(int(float(info.get("/sys/info/ram_usage", "0"))))
-        except (ValueError, TypeError):
-            ram_val = "0"
-
-        try:
-            flash_val = str(int(float(info.get("/sys/info/flash_usage", "0"))))
-        except (ValueError, TypeError):
-            flash_val = "0"
+        # Each var is its own request, so one can be missing (timeout) or come
+        # back unparseable while the others are fine. Leave that key out
+        # rather than publishing 0: the sensor then holds its last value
+        # instead of recording a fake reboot or 0% flash usage.
+        measured = {}
+        for key, var_name, convert in (
+            ("dl_uptime", "/sys/info/uptime", lambda v: str(int(v))),
+            ("dl_cpu_load", "/sys/info/cpu_usage", lambda v: str(v / 100.0)),
+            ("ram_usage_percent", "/sys/info/ram_usage", lambda v: str(int(v))),
+            ("flash_usage_percent", "/sys/info/flash_usage", lambda v: str(int(v))),
+        ):
+            try:
+                measured[key] = convert(float(info[var_name]))
+            except (KeyError, ValueError, TypeError):
+                _LOGGER.debug("Gateway var %s missing or unreadable this poll", var_name)
 
         return {
             "DEVICE_TYPE": "PVS",
@@ -350,12 +346,9 @@ class VarserverClient:
             "HWVER": hw_ver,
             "STATE": "working",
             "STATEDESCR": "Working",
-            "dl_uptime": uptime_val,
-            "dl_cpu_load": cpu_val,
+            **measured,
             "dl_mem_used": "0",
             "dl_flash_avail": "0",
-            "ram_usage_percent": ram_val,
-            "flash_usage_percent": flash_val,
             "flashwear_percent": str(fw_pct) if fw_pct is not None else None,
             "dl_err_count": "0",
             "dl_comm_err": "0",
@@ -391,13 +384,12 @@ class VarserverClient:
                 i_a = float(data.get("i3phsumA", 0))
                 freq = float(data.get("freqHz", 0))
                 temp = float(data.get("tHtsnkDegc", 0))
-                lte = round(float(data.get("ltea3phsumKwh", 0)), 2)
                 # MPPT fallback to AC values if DC not available
                 p_mppt = float(data.get("pMppt1Kw", p_kw))
                 v_mppt = float(data.get("vMppt1V", v_v))
                 i_mppt = float(data.get("iMppt1A", i_a))
 
-                devices.append({
+                inverter_device = {
                     "DEVICE_TYPE": "Inverter",
                     "SERIAL": sn,
                     "MODEL": model,
@@ -407,7 +399,6 @@ class VarserverClient:
                     "STATE": "working",
                     "STATEDESCR": "Working",
                     "DATATIME": datatime,
-                    "ltea_3phsum_kwh": str(lte),
                     "p_3phsum_kw": str(p_kw),
                     "vln_3phavg_v": str(v_v),
                     "i_3phsum_a": str(i_a),
@@ -416,7 +407,14 @@ class VarserverClient:
                     "p_mppt1_kw": str(p_mppt),
                     "v_mppt1_v": str(v_mppt),
                     "i_mppt1_a": str(i_mppt),
-                })
+                }
+                # A lifetime counter must never be defaulted: a 0 here is
+                # recorded as the counter falling to zero and coming back.
+                if "ltea3phsumKwh" in data:
+                    inverter_device["ltea_3phsum_kwh"] = str(
+                        round(float(data["ltea3phsumKwh"]), 2)
+                    )
+                devices.append(inverter_device)
             except Exception as e:
                 _LOGGER.debug("Error building inverter device: %s", e)
 
@@ -457,14 +455,16 @@ class VarserverClient:
                     "p_3phsum_kw": str(float(data.get("p3phsumKw", 0))),
                     "v12_v": str(float(data.get("v12V", 0))),
                     "freq_hz": str(float(data.get("freqHz", 0))),
-                    "net_ltea_3phsum_kwh": str(
-                        round(float(data.get("netLtea3phsumKwh", 0)), 2)
-                    ),
                     "ct_scl_fctr": str(int(float(data.get("ctSclFctr", 1)))),
                     "q_3phsum_kvar": str(float(data.get("q3phsumKvar", 0))),
                     "s_3phsum_kva": str(float(data.get("s3phsumKva", 0))),
                     "tot_pf_rto": str(float(data.get("totPfRto", 0))),
                 }
+
+                if "netLtea3phsumKwh" in data:
+                    meter_device["net_ltea_3phsum_kwh"] = str(
+                        round(float(data["netLtea3phsumKwh"]), 2)
+                    )
 
                 if is_production:
                     i3ph = float(data.get("i3phsumA", 0))

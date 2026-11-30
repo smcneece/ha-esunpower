@@ -75,6 +75,7 @@ def create_vmeter(data):
     freq = []
     volts = []
     state = "working"
+    lifetime_known = True
 
     inverters = data.get(INVERTER_DEVICE_TYPE, {})
     if not inverters:
@@ -86,7 +87,12 @@ def create_vmeter(data):
         try:
             if "STATE" in inverter and inverter["STATE"] != "working":
                 state = inverter["STATE"]
-            kwh += float(inverter.get("ltea_3phsum_kwh", "0"))
+            if "ltea_3phsum_kwh" in inverter:
+                kwh += float(inverter["ltea_3phsum_kwh"])
+            else:
+                # Summing without this inverter would publish a lifetime
+                # total that is short by its whole production.
+                lifetime_known = False
             kw += float(inverter.get("p_mppt1_kw", "0"))
             amps += float(inverter.get("i_3phsum_a", "0"))
             # Skip zero readings: cached/offline inverters are sanitized to
@@ -174,6 +180,8 @@ def create_vmeter(data):
 
         _LOGGER.info("Created virtual meter: %s (aggregated from %d inverters)",
                     display_serial, len(inverters))
+        if not lifetime_known:
+            del data[METER_DEVICE_TYPE][vmeter_serial]["net_ltea_3phsum_kwh"]
     except Exception as e:
         _LOGGER.error("Failed to create virtual meter: %s", e)
     
