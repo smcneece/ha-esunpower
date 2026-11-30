@@ -38,6 +38,10 @@ _GATEWAY_VARS = [
 ]
 
 
+class VarserverPollError(Exception):
+    """A poll could not read the PVS gateway, so it produced no usable data."""
+
+
 def _iso_to_datatime(iso_str: str) -> str:
     """Convert ISO8601 timestamp to legacy DATATIME format 'YYYY,MM,DD,HH,MM,SS'."""
     try:
@@ -61,6 +65,8 @@ class VarserverClient:
         self._host = host
         self._password = password
         self._cookies = None
+        # HTTP status of the last /auth response, None if the request failed
+        self._last_auth_status: int | None = None
 
     async def authenticate(self) -> bool:
         """Authenticate to PVS and store session cookie.
@@ -73,11 +79,13 @@ class VarserverClient:
         headers = {"Authorization": f"basic {auth_token}"}
         url = f"https://{self._host}/auth?login"
 
+        self._last_auth_status = None
         try:
             async with self._session.get(
                 url, headers=headers, ssl=False,
                 timeout=aiohttp.ClientTimeout(total=15)
             ) as response:
+                self._last_auth_status = response.status
                 if response.status != 200:
                     _LOGGER.error(
                         "Varserver auth failed: HTTP %d", response.status
@@ -251,18 +259,32 @@ class VarserverClient:
         """Poll all devices and return legacy {"devices": [...]} format.
 
         Empty inverter list at night is handled gracefully (not an error).
-        Returns {"devices": []} on complete failure.
+        Raises VarserverPollError when the gateway cannot be read.
+
+        Every request below swallows its own errors and returns {}, so without
+        this check an unreachable PVS or a rejected password came back as
+        {"devices": []}. That is truthy, so the coordinator treated it as a
+        successful poll: it overwrote the disk cache with no PVS or meters,
+        never counted the failure, and never reached its re-authentication
+        and "PVS Authentication Failure" notification path.
         """
         # Re-auth before every poll - PVS sessions expire in ~5 minutes,
         # which is shorter than a typical polling interval.
-        await self.authenticate()
+        authenticated = await self.authenticate()
 
         devices = []
 
-        # Gateway (PVS device) - always present
+        # Gateway (PVS device) - always present when the PVS is reachable
         gateway_device = await self._build_gateway(pvs_serial)
-        if gateway_device:
-            devices.append(gateway_device)
+        if gateway_device is None:
+            if not authenticated and self._last_auth_status in (401, 403):
+                raise VarserverPollError(
+                    f"PVS authentication failed (HTTP {self._last_auth_status})"
+                )
+            raise VarserverPollError(
+                "PVS returned no gateway data (unreachable or not responding)"
+            )
+        devices.append(gateway_device)
 
         # Inverters - empty list at night is normal, not an error
         inverter_devices = await self._build_inverters()
