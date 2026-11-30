@@ -245,7 +245,7 @@ SUNPOWER_SENSORS = {
             "METER_VAR": {
                 "field": "q_3phsum_kvar",
                 "title": "{SUN_POWER}{DESCR}Reactive Power",
-                "unit": UnitOfReactivePower.VOLT_AMPERE_REACTIVE,
+                "unit": UnitOfReactivePower.KILO_VOLT_AMPERE_REACTIVE,
                 "icon": "mdi:flash",
                 "device": SensorDeviceClass.REACTIVE_POWER,
                 "state": SensorStateClass.MEASUREMENT,
@@ -254,7 +254,7 @@ SUNPOWER_SENSORS = {
             "METER_VA": {
                 "field": "s_3phsum_kva",
                 "title": "{SUN_POWER}{DESCR}Apparent Power",
-                "unit": UnitOfApparentPower.VOLT_AMPERE,
+                "unit": UnitOfApparentPower.KILO_VOLT_AMPERE,
                 "icon": "mdi:flash",
                 "device": SensorDeviceClass.APPARENT_POWER,
                 "state": SensorStateClass.MEASUREMENT,
