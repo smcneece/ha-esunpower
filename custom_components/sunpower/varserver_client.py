@@ -14,6 +14,7 @@ Why this exists:
 import asyncio
 import base64
 import logging
+import time
 from datetime import datetime, timezone
 
 import aiohttp
@@ -36,6 +37,12 @@ _GATEWAY_VARS = [
     "/sys/info/flash_usage",
     "/sys/info/cpu_usage",
 ]
+
+# The PVS stamps each meter reading (msmtEps) on a 5-minute cadence, day and
+# night. A PVS6 can keep answering /vars with HTTP 200 while serving the same
+# meter readings for hours, so a meter is reported as stale once its timestamp
+# has not advanced for this long (two missed intervals, plus slack).
+METER_STALE_AFTER_SECONDS = 15 * 60
 
 
 def _iso_to_datatime(iso_str: str) -> str:
@@ -61,6 +68,38 @@ class VarserverClient:
         self._host = host
         self._password = password
         self._cookies = None
+        # serial -> (last msmtEps seen, monotonic time it was first seen)
+        self._meter_readings: dict[str, tuple[str, float]] = {}
+        self._stale_meters: set[str] = set()
+
+    def _meter_state(self, sn: str, msmt: str | None) -> tuple[str, str]:
+        """Return (STATE, STATEDESCR) for a meter from how its timestamp moves.
+
+        Compares the PVS's own measurement timestamp between polls, timed on
+        Home Assistant's monotonic clock, so a skewed PVS clock cannot cause a
+        false alarm. A missing timestamp is never judged.
+        """
+        if not msmt:
+            return "working", "Working"
+        now = time.monotonic()
+        last = self._meter_readings.get(sn)
+        if last is None or last[0] != msmt:
+            self._meter_readings[sn] = (msmt, now)
+            if sn in self._stale_meters:
+                self._stale_meters.discard(sn)
+                _LOGGER.info("Power meter %s is reporting new readings again", sn)
+            return "working", "Working"
+        if now - last[1] < METER_STALE_AFTER_SECONDS:
+            return "working", "Working"
+        if sn not in self._stale_meters:
+            self._stale_meters.add(sn)
+            _LOGGER.warning(
+                "Power meter %s has served the same reading (measured %s) for %d "
+                "minutes while the PVS keeps answering. Its values are frozen "
+                "on the PVS side",
+                sn, msmt, (now - last[1]) // 60,
+            )
+        return "error", f"Stale: no new reading since {msmt}"
 
     async def authenticate(self) -> bool:
         """Authenticate to PVS and store session cookie.
@@ -444,14 +483,15 @@ class VarserverClient:
                 datatime = _iso_to_datatime(
                     data.get("msmtEps", "1970-01-01T00:00:00Z")
                 )
+                state, state_descr = self._meter_state(sn, data.get("msmtEps"))
 
                 meter_device = {
                     "DEVICE_TYPE": "Power Meter",
                     "SERIAL": sn,
                     "MODEL": model,
                     "DESCR": f"Power Meter {sn}",
-                    "STATE": "working",
-                    "STATEDESCR": "Working",
+                    "STATE": state,
+                    "STATEDESCR": state_descr,
                     "TYPE": meter_type,
                     "DATATIME": datatime,
                     "p_3phsum_kw": str(float(data.get("p3phsumKw", 0))),
