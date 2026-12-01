@@ -214,6 +214,18 @@ SUNPOWER_SENSORS = {
     METER_DEVICE_TYPE: {
         "unique_id": "meter",
         "sensors": {
+            # Measurement timestamp the PVS attaches to each meter reading (msmtEps).
+            # When the PVS keeps answering polls but its meter readings freeze, this
+            # stops advancing while every value sensor keeps showing the old number.
+            "METER_LAST_REPORTED": {
+                "field": "DATATIME",
+                "title": "{SUN_POWER}{DESCR}Last Reported",
+                "unit": None,
+                "icon": "mdi:clock-outline",
+                "device": SensorDeviceClass.TIMESTAMP,
+                "state": None,
+                "entity_category": EntityCategory.DIAGNOSTIC,
+            },
             "METER_FREQUENCY": {
                 "field": "freq_hz",
                 "title": "{SUN_POWER}{DESCR}Frequency",
@@ -245,7 +257,7 @@ SUNPOWER_SENSORS = {
             "METER_VAR": {
                 "field": "q_3phsum_kvar",
                 "title": "{SUN_POWER}{DESCR}Reactive Power",
-                "unit": UnitOfReactivePower.VOLT_AMPERE_REACTIVE,
+                "unit": UnitOfReactivePower.KILO_VOLT_AMPERE_REACTIVE,
                 "icon": "mdi:flash",
                 "device": SensorDeviceClass.REACTIVE_POWER,
                 "state": SensorStateClass.MEASUREMENT,
@@ -254,7 +266,7 @@ SUNPOWER_SENSORS = {
             "METER_VA": {
                 "field": "s_3phsum_kva",
                 "title": "{SUN_POWER}{DESCR}Apparent Power",
-                "unit": UnitOfApparentPower.VOLT_AMPERE,
+                "unit": UnitOfApparentPower.KILO_VOLT_AMPERE,
                 "icon": "mdi:flash",
                 "device": SensorDeviceClass.APPARENT_POWER,
                 "state": SensorStateClass.MEASUREMENT,

@@ -14,6 +14,7 @@ Why this exists:
 import asyncio
 import base64
 import logging
+import time
 from datetime import datetime, timezone
 
 import aiohttp
@@ -36,6 +37,16 @@ _GATEWAY_VARS = [
     "/sys/info/flash_usage",
     "/sys/info/cpu_usage",
 ]
+
+# The PVS stamps each meter reading (msmtEps) on a 5-minute cadence, day and
+# night. A PVS6 can keep answering /vars with HTTP 200 while serving the same
+# meter readings for hours, so a meter is reported as stale once its timestamp
+# has not advanced for this long (two missed intervals, plus slack).
+METER_STALE_AFTER_SECONDS = 15 * 60
+
+
+class VarserverPollError(Exception):
+    """A poll could not read the PVS gateway, so it produced no usable data."""
 
 
 def _iso_to_datatime(iso_str: str) -> str:
@@ -61,6 +72,40 @@ class VarserverClient:
         self._host = host
         self._password = password
         self._cookies = None
+        # serial -> (last msmtEps seen, monotonic time it was first seen)
+        self._meter_readings: dict[str, tuple[str, float]] = {}
+        self._stale_meters: set[str] = set()
+
+    def _meter_state(self, sn: str, msmt: str | None) -> tuple[str, str]:
+        """Return (STATE, STATEDESCR) for a meter from how its timestamp moves.
+
+        Compares the PVS's own measurement timestamp between polls, timed on
+        Home Assistant's monotonic clock, so a skewed PVS clock cannot cause a
+        false alarm. A missing timestamp is never judged.
+        """
+        if not msmt:
+            return "working", "Working"
+        now = time.monotonic()
+        last = self._meter_readings.get(sn)
+        if last is None or last[0] != msmt:
+            self._meter_readings[sn] = (msmt, now)
+            if sn in self._stale_meters:
+                self._stale_meters.discard(sn)
+                _LOGGER.info("Power meter %s is reporting new readings again", sn)
+            return "working", "Working"
+        if now - last[1] < METER_STALE_AFTER_SECONDS:
+            return "working", "Working"
+        if sn not in self._stale_meters:
+            self._stale_meters.add(sn)
+            _LOGGER.warning(
+                "Power meter %s has served the same reading (measured %s) for %d "
+                "minutes while the PVS keeps answering. Its values are frozen "
+                "on the PVS side",
+                sn, msmt, (now - last[1]) // 60,
+            )
+        return "error", f"Stale: no new reading since {msmt}"
+        # HTTP status of the last /auth response, None if the request failed
+        self._last_auth_status: int | None = None
 
     async def authenticate(self) -> bool:
         """Authenticate to PVS and store session cookie.
@@ -73,11 +118,13 @@ class VarserverClient:
         headers = {"Authorization": f"basic {auth_token}"}
         url = f"https://{self._host}/auth?login"
 
+        self._last_auth_status = None
         try:
             async with self._session.get(
                 url, headers=headers, ssl=False,
                 timeout=aiohttp.ClientTimeout(total=15)
             ) as response:
+                self._last_auth_status = response.status
                 if response.status != 200:
                     _LOGGER.error(
                         "Varserver auth failed: HTTP %d", response.status
@@ -251,18 +298,32 @@ class VarserverClient:
         """Poll all devices and return legacy {"devices": [...]} format.
 
         Empty inverter list at night is handled gracefully (not an error).
-        Returns {"devices": []} on complete failure.
+        Raises VarserverPollError when the gateway cannot be read.
+
+        Every request below swallows its own errors and returns {}, so without
+        this check an unreachable PVS or a rejected password came back as
+        {"devices": []}. That is truthy, so the coordinator treated it as a
+        successful poll: it overwrote the disk cache with no PVS or meters,
+        never counted the failure, and never reached its re-authentication
+        and "PVS Authentication Failure" notification path.
         """
         # Re-auth before every poll - PVS sessions expire in ~5 minutes,
         # which is shorter than a typical polling interval.
-        await self.authenticate()
+        authenticated = await self.authenticate()
 
         devices = []
 
-        # Gateway (PVS device) - always present
+        # Gateway (PVS device) - always present when the PVS is reachable
         gateway_device = await self._build_gateway(pvs_serial)
-        if gateway_device:
-            devices.append(gateway_device)
+        if gateway_device is None:
+            if not authenticated and self._last_auth_status in (401, 403):
+                raise VarserverPollError(
+                    f"PVS authentication failed (HTTP {self._last_auth_status})"
+                )
+            raise VarserverPollError(
+                "PVS returned no gateway data (unreachable or not responding)"
+            )
+        devices.append(gateway_device)
 
         # Inverters - empty list at night is normal, not an error
         inverter_devices = await self._build_inverters()
@@ -322,25 +383,21 @@ class VarserverClient:
         model = f"PV Supervisor {model_raw}"
         hw_ver = f"{model_raw} {hw_rev}" if hw_rev else model_raw
 
-        try:
-            uptime_val = str(int(float(info.get("/sys/info/uptime", "0"))))
-        except (ValueError, TypeError):
-            uptime_val = "0"
-
-        try:
-            cpu_val = str(float(info.get("/sys/info/cpu_usage", "0")) / 100.0)
-        except (ValueError, TypeError):
-            cpu_val = "0"
-
-        try:
-            ram_val = str(int(float(info.get("/sys/info/ram_usage", "0"))))
-        except (ValueError, TypeError):
-            ram_val = "0"
-
-        try:
-            flash_val = str(int(float(info.get("/sys/info/flash_usage", "0"))))
-        except (ValueError, TypeError):
-            flash_val = "0"
+        # Each var is its own request, so one can be missing (timeout) or come
+        # back unparseable while the others are fine. Leave that key out
+        # rather than publishing 0: the sensor then holds its last value
+        # instead of recording a fake reboot or 0% flash usage.
+        measured = {}
+        for key, var_name, convert in (
+            ("dl_uptime", "/sys/info/uptime", lambda v: str(int(v))),
+            ("dl_cpu_load", "/sys/info/cpu_usage", lambda v: str(v / 100.0)),
+            ("ram_usage_percent", "/sys/info/ram_usage", lambda v: str(int(v))),
+            ("flash_usage_percent", "/sys/info/flash_usage", lambda v: str(int(v))),
+        ):
+            try:
+                measured[key] = convert(float(info[var_name]))
+            except (KeyError, ValueError, TypeError):
+                _LOGGER.debug("Gateway var %s missing or unreadable this poll", var_name)
 
         return {
             "DEVICE_TYPE": "PVS",
@@ -350,12 +407,9 @@ class VarserverClient:
             "HWVER": hw_ver,
             "STATE": "working",
             "STATEDESCR": "Working",
-            "dl_uptime": uptime_val,
-            "dl_cpu_load": cpu_val,
+            **measured,
             "dl_mem_used": "0",
             "dl_flash_avail": "0",
-            "ram_usage_percent": ram_val,
-            "flash_usage_percent": flash_val,
             "flashwear_percent": str(fw_pct) if fw_pct is not None else None,
             "dl_err_count": "0",
             "dl_comm_err": "0",
@@ -391,13 +445,12 @@ class VarserverClient:
                 i_a = float(data.get("i3phsumA", 0))
                 freq = float(data.get("freqHz", 0))
                 temp = float(data.get("tHtsnkDegc", 0))
-                lte = round(float(data.get("ltea3phsumKwh", 0)), 2)
                 # MPPT fallback to AC values if DC not available
                 p_mppt = float(data.get("pMppt1Kw", p_kw))
                 v_mppt = float(data.get("vMppt1V", v_v))
                 i_mppt = float(data.get("iMppt1A", i_a))
 
-                devices.append({
+                inverter_device = {
                     "DEVICE_TYPE": "Inverter",
                     "SERIAL": sn,
                     "MODEL": model,
@@ -407,7 +460,6 @@ class VarserverClient:
                     "STATE": "working",
                     "STATEDESCR": "Working",
                     "DATATIME": datatime,
-                    "ltea_3phsum_kwh": str(lte),
                     "p_3phsum_kw": str(p_kw),
                     "vln_3phavg_v": str(v_v),
                     "i_3phsum_a": str(i_a),
@@ -416,7 +468,14 @@ class VarserverClient:
                     "p_mppt1_kw": str(p_mppt),
                     "v_mppt1_v": str(v_mppt),
                     "i_mppt1_a": str(i_mppt),
-                })
+                }
+                # A lifetime counter must never be defaulted: a 0 here is
+                # recorded as the counter falling to zero and coming back.
+                if "ltea3phsumKwh" in data:
+                    inverter_device["ltea_3phsum_kwh"] = str(
+                        round(float(data["ltea3phsumKwh"]), 2)
+                    )
+                devices.append(inverter_device)
             except Exception as e:
                 _LOGGER.debug("Error building inverter device: %s", e)
 
@@ -444,27 +503,30 @@ class VarserverClient:
                 datatime = _iso_to_datatime(
                     data.get("msmtEps", "1970-01-01T00:00:00Z")
                 )
+                state, state_descr = self._meter_state(sn, data.get("msmtEps"))
 
                 meter_device = {
                     "DEVICE_TYPE": "Power Meter",
                     "SERIAL": sn,
                     "MODEL": model,
                     "DESCR": f"Power Meter {sn}",
-                    "STATE": "working",
-                    "STATEDESCR": "Working",
+                    "STATE": state,
+                    "STATEDESCR": state_descr,
                     "TYPE": meter_type,
                     "DATATIME": datatime,
                     "p_3phsum_kw": str(float(data.get("p3phsumKw", 0))),
                     "v12_v": str(float(data.get("v12V", 0))),
                     "freq_hz": str(float(data.get("freqHz", 0))),
-                    "net_ltea_3phsum_kwh": str(
-                        round(float(data.get("netLtea3phsumKwh", 0)), 2)
-                    ),
                     "ct_scl_fctr": str(int(float(data.get("ctSclFctr", 1)))),
                     "q_3phsum_kvar": str(float(data.get("q3phsumKvar", 0))),
                     "s_3phsum_kva": str(float(data.get("s3phsumKva", 0))),
                     "tot_pf_rto": str(float(data.get("totPfRto", 0))),
                 }
+
+                if "netLtea3phsumKwh" in data:
+                    meter_device["net_ltea_3phsum_kwh"] = str(
+                        round(float(data["netLtea3phsumKwh"]), 2)
+                    )
 
                 if is_production:
                     i3ph = float(data.get("i3phsumA", 0))

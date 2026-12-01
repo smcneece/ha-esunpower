@@ -3,6 +3,45 @@
 All notable changes to the Enhanced SunPower Home Assistant Integration will be documented in this file.
 
 
+## [v2026.12.1] - 2026-12-01
+
+### Bug Fix: A Poll That Couldn't Reach the PVS Was Treated as a Success
+
+**Contributor:** Special thanks to [@aiden0rchad](https://github.com/aiden0rchad) for the diagnosis, fix, and test coverage (PR #106)
+
+When the PVS was unreachable or rejected the password, the varserver client quietly returned an empty device list, and the integration treated that as a successful poll. During an outage this overwrote the local cache with data missing the PVS and meters, so after the first failed poll the entities went unavailable instead of holding their last values, and a Home Assistant restart during the outage created no entities. The failure counters on the Diagnostics device also stayed at zero, and a wrong or changed password never raised the "PVS Authentication Failure" notification.
+
+A poll that can't read the PVS gateway now counts as a failure. A rejected password (HTTP 401 or 403) takes the existing re-authentication and notification path, anything else (timeouts, network errors, a busy PVS) is counted as an ordinary failure and falls back to the intact cache. A failed poll also no longer sends four more device queries to a PVS that is already not answering.
+
+### Improvement: Power Meters Report When Their Readings Freeze
+
+**Contributor:** Special thanks to [@aiden0rchad](https://github.com/aiden0rchad) for finding this on a live system, the fix, and test coverage (PR #105)
+
+A PVS can keep answering polls normally while serving the same power meter readings for hours, and nothing in the integration noticed. Two changes:
+
+- Each real power meter now has a **Last Reported** diagnostic sensor, the PVS's own timestamp for the meter's latest reading, the same as inverters already have. The virtual production meter doesn't get one.
+- If a meter's timestamp hasn't advanced for 15 minutes, its **State** binary sensor turns off and one warning is logged. It turns back on, with one info line in the log, as soon as a new reading arrives. Meters stamp a reading every 5 minutes day and night, so 15 minutes allows for two missed readings.
+
+No sensor values change, the integration only reports the freeze. Inverters are not checked, since they normally stop reporting overnight when the panels aren't producing.
+
+### Bug Fix: Missing PVS Values No Longer Published as 0
+
+**Contributor:** Special thanks to [@aiden0rchad](https://github.com/aiden0rchad) for the analysis, fix, and test coverage (PR #108)
+
+When a value was missing from a PVS response, for example because one of the PVS gateway requests timed out while the others answered, the integration filled in 0 and published it as a real reading. Now the value is left out for that poll and the sensor keeps its last reading. This covers:
+
+- PVS **Uptime**, **System Load**, **RAM Usage** and **Flash Usage**. A 0 recorded a reboot that never happened, or 0% flash usage, and also reset the once-a-day throttle on the flash memory alert.
+- Inverter and power meter **Lifetime Power**. A 0 would have shown in the Energy Dashboard as the counter dropping to zero and coming back.
+- The virtual production meter's **Lifetime Power**. If any inverter's lifetime value is missing, the total is skipped for that poll instead of publishing a sum that's short by that inverter's whole production.
+
+Values the PVS does return are published exactly as before, including a real 0. Instantaneous readings like power, voltage and temperature are unchanged.
+
+### Bug Fix: Meter Reactive and Apparent Power Showed the Wrong Unit
+
+**Contributor:** Special thanks to [@aiden0rchad](https://github.com/aiden0rchad) for spotting and verifying this (PR #107)
+
+The power meters' **Reactive Power** and **Apparent Power** sensors were labelled var and VA, but the PVS reports them in kvar and kVA, so they appeared 1000 times too small. The integration now reports them as kvar and kVA. On existing installs Home Assistant keeps showing var and VA and converts the value, so for example a reading that used to show 2.65 var now correctly shows 2652 var. New installs show kvar and kVA. To display kvar and kVA on an existing install, change the unit in each sensor's settings. Entity IDs don't change, and long-term statistics continue, but readings recorded before this version stay 1000 times too small.
+
 ## [v2026.11.2] - 2026-11-14
 
 ### Improvement: PVS Host Can Be a Hostname
