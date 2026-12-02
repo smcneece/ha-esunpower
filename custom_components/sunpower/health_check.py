@@ -2,10 +2,49 @@
 
 import logging
 import time
+from datetime import datetime, timezone
 
 from .data_processor import mask_pvs_serial
 
 _LOGGER = logging.getLogger(__name__)
+
+# An inverter whose last report trails the freshest inverter on the same PVS by
+# more than this has stopped reporting. Inverters report every 5 minutes and
+# stop within minutes of each other at sunset, so an hour leaves wide margin.
+INVERTER_LAG_THRESHOLD_SECONDS = 60 * 60
+
+
+def _datatime_to_epoch(value):
+    """Parse a DATATIME string ("YYYY,MM,DD,HH,MM,SS", UTC) to epoch seconds.
+
+    Returns None when the value is missing, malformed, or a placeholder from
+    before 2000 (the varserver client substitutes 1970 when msmtEps is absent).
+    """
+    try:
+        dt = datetime.strptime(value, "%Y,%m,%d,%H,%M,%S").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    return dt.timestamp() if dt.year >= 2000 else None
+
+
+def find_lagging_inverters(inverter_data, threshold=INVERTER_LAG_THRESHOLD_SECONDS):
+    """Return serials whose last report trails the freshest inverter by > threshold.
+
+    Inverters are compared with each other, not with the clock. At night they
+    all stop together, and a PVS that freezes leaves them all equally old, so
+    neither case flags anything. An inverter that stops while its siblings keep
+    reporting falls further behind on every poll. Inverters restored from the
+    cache keep their last DATATIME, so this also catches one that the PVS has
+    stopped listing. Needs at least two inverters with a usable timestamp.
+    """
+    times = {serial: _datatime_to_epoch(data.get('DATATIME'))
+             for serial, data in inverter_data.items()}
+    known = [t for t in times.values() if t is not None]
+    if len(known) < 2:
+        return set()
+    newest = max(known)
+    return {serial for serial, t in times.items()
+            if t is not None and newest - t > threshold}
 
 
 def initialize_inverter_tracking(cache, inverter_data):
@@ -65,6 +104,8 @@ def check_inverter_health(hass, entry, cache, current_inverter_data):
     persistent_errors = []
     recoveries = []
 
+    lagging = find_lagging_inverters(current_inverter_data)
+
     for serial, data in current_inverter_data.items():
         health = cache.inverter_health[serial]
 
@@ -87,11 +128,12 @@ def check_inverter_health(hass, entry, cache, current_inverter_data):
             has_valid_power = False
             power_float = 0.0
 
-        # RESTORED ORIGINAL LOGIC: Only flag failures for MISSING inverters, not STATE changes
-        # If inverter is present in JSON (regardless of STATE), it's communicating
-        # This matches the original github_staging logic that worked correctly
+        # Judge by whether the inverter is still reporting, never by STATE.
+        # Presence alone is not enough: an inverter missing from a poll is
+        # restored from the cache, so a dead one would always look present.
+        # It counts as working while its last report keeps up with its siblings'.
         inverter_state = data.get('STATE', '').lower()
-        is_working = data.get('DATATIME') is not None  # Present with recent data = working
+        is_working = data.get('DATATIME') is not None and serial not in lagging
 
         # Enhanced debug logging to understand the notification pattern
         _LOGGER.debug("Inverter %s: STATE=%s, was_working=%s, consecutive_failures=%d, will_notify=%s",
@@ -106,7 +148,10 @@ def check_inverter_health(hass, entry, cache, current_inverter_data):
             # Check for recovery from persistent error
             if health['first_error_time'] is not None:
                 error_duration_hours = (current_time - health['first_error_time']) / 3600
-                _LOGGER.info("Inverter %s recovered after %.1f hours in error state", serial, error_duration_hours)
+                # A short gap is routine (an inverter waking a few minutes after
+                # its siblings at sunrise), so only log loudly after an alert.
+                log = _LOGGER.info if health['persistent_error_notified'] else _LOGGER.debug
+                log("Inverter %s recovered after %.1f hours in error state", serial, error_duration_hours)
 
                 # Collect recovery for batching if we had notified about persistent error
                 if health['persistent_error_notified']:
