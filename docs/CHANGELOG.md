@@ -3,6 +3,18 @@
 All notable changes to the Enhanced SunPower Home Assistant Integration will be documented in this file.
 
 
+## [v2026.12.2] - 2026-12-07
+
+### Bug Fix: Dead Inverters Now Trigger the Persistent Inverter Alert
+
+**Contributor:** Special thanks to [@aiden0rchad](https://github.com/aiden0rchad) for the analysis, fix, and test coverage (PR #109)
+
+The 24-hour "PERSISTENT INVERTER ISSUE" alert could effectively never fire. An inverter counted as working whenever it had a last-reported timestamp, and a dead one always did: the PVS kept listing it with its old timestamp, or the integration restored it from the cache with that timestamp intact. A dead inverter just showed 0 power with its State sensor still on.
+
+An inverter now counts as working only while its last report is within an hour of the most recent report from the other inverters on the same PVS. Inverters are compared with each other rather than with the clock, so nights (when all inverters stop together) and a PVS that stops updating everything at once don't flag anything. An inverter that wakes a few minutes after the others at sunrise is not reported, and the existing 24-hour wait still applies before any alert is sent. Systems with a single inverter are unchanged.
+
+This alert is sent regardless of your notification settings. If you already have an inverter that stopped reporting, expect one alert about 24 hours after updating, and again about 24 hours after each Home Assistant restart until it's fixed. An array covered by snow or heavy shade for more than a day, while your other inverters keep reporting, can also trigger it.
+
 ## [v2026.12.1] - 2026-12-01
 
 ### Bug Fix: A Poll That Couldn't Reach the PVS Was Treated as a Success
