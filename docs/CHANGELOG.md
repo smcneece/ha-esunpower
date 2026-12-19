@@ -3,6 +3,14 @@
 All notable changes to the Enhanced SunPower Home Assistant Integration will be documented in this file.
 
 
+## [v2026.12.3] - 2026-12-19
+
+### Bug Fix: Battery Control Changes Now Report When the PVS Doesn't Confirm Them
+
+Reported in [issue #112](https://github.com/smcneece/ha-esunpower/issues/112) by @zz1049. When the PVS didn't confirm a change to **Battery Mode** or **Battery Reserve Percentage**, for example because the request timed out while its data service was hung, the integration still logged the change as "set successfully" and the action finished normally, so automations treated it as sent.
+
+Now an unconfirmed change makes the select action fail with "The PVS did not confirm the ... change", logs a warning, and re-reads the current value from the PVS. The change can still take effect after a timeout, so check the current value before retrying. Changes the PVS confirms work exactly as before.
+
 ## [v2026.12.2] - 2026-12-07
 
 ### Bug Fix: Dead Inverters Now Trigger the Persistent Inverter Alert
