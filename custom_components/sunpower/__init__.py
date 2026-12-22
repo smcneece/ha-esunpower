@@ -63,6 +63,7 @@ from .health_check import (
 # Import battery handler functions
 from .battery_handler import (
     convert_ess_data,
+    fetch_battery_config,
     get_battery_configuration,
 )
 
@@ -809,9 +810,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 diag_serial, diag_device = create_diagnostic_device_data(hass, entry, cache, inverter_data, meter_data, current_polling_interval, polling_enabled)
                 data[DIAGNOSTIC_DEVICE_TYPE] = {diag_serial: diag_device}
 
-                # This path never polls battery_config fresh - restore the last
-                # known value so the battery select entities don't go "Unknown"
-                # just because this cycle used cached data (see issue #90).
+                # battery_config isn't part of the disk cache, so after a restart
+                # or reload there is no last known value to restore below. Read it
+                # once here, otherwise the battery selects stay "Unknown" until
+                # the first real poll (see issue #112).
+                if not cache.battery_config and any(
+                    data.get(t) for t in ("Energy Storage System", "ESS", "SunVault")
+                ):
+                    try:
+                        cache.battery_config = await fetch_battery_config(varserver_client) or None
+                    except Exception as config_error:
+                        _LOGGER.debug("Battery config read failed (non-critical): %s", config_error)
+
+                # Otherwise this path doesn't poll battery_config - restore the
+                # last known value so the battery select entities don't go
+                # "Unknown" just because this cycle used cached data (issue #90).
                 _restore_battery_config_if_missing(data, cache)
 
                 notify_using_cached_data(hass, entry, cache, "polling_interval_not_elapsed", cache_age, current_polling_interval)
@@ -974,33 +987,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 # Only works with new firmware (varserver)
                 if varserver_client:
                     try:
-                        battery_config = {}
-
-                        # Poll configured control_mode from varserver config path.
                         # Note: op_mode (real-time operational state) is a separate field
                         # already in the ESS device dict and exposed via the ESS_OP_MODE sensor.
                         # These are different: control_mode is what the user configured,
                         # op_mode is what the battery firmware is currently doing.
-                        _LOGGER.debug("Polling battery control mode (control_mode)")
-                        control_mode = await varserver_client.get_var(
-                            "/ess/config/dcm/mode_param/control_mode"
-                        )
+                        _LOGGER.debug("Polling battery config (control_mode, min_customer_soc)")
+                        battery_config = await fetch_battery_config(varserver_client)
+                        control_mode = battery_config.get("control_mode")
                         if control_mode:
-                            battery_config["control_mode"] = control_mode
                             # Also store in ESS device dicts so it can be exposed as a sensor
                             # alongside op_mode, letting users compare configured vs operational mode
                             for ess_type in ("Energy Storage System", "ESS", "SunVault"):
                                 ess_devices = data.get(ess_type, {})
                                 for device in ess_devices.values():
                                     device["configured_mode"] = control_mode
-
-                        # min_customer_soc must also be polled separately
-                        _LOGGER.debug("Polling battery minimum reserve (min_customer_soc)")
-                        min_soc = await varserver_client.get_var(
-                            "/ess/config/dcm/control_param/min_customer_soc"
-                        )
-                        if min_soc is not None:
-                            battery_config["min_customer_soc"] = min_soc
 
                         if battery_config:
                             data["battery_config"] = battery_config

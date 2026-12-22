@@ -11,30 +11,45 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .battery_handler import CONTROL_MODE_VAR, MIN_CUSTOMER_SOC_VAR
 from .const import DOMAIN
 from .data_processor import mask_pvs_serial
 
 _LOGGER = logging.getLogger(__name__)
 
 
-async def _raise_unconfirmed(coordinator, what: str, option: str) -> None:
+async def _raise_unconfirmed(coordinator, client, var: str, what: str, option: str) -> None:
     """Report a write the PVS did not confirm, then raise so callers see it.
 
     set_var() returns False when the PVS gives no confirmation, for example a
     timeout while its data service is hung (issue #112). The change can still
-    take effect, so refresh first to show the PVS's real value, and word the
-    error as "not confirmed" rather than "failed". Raising makes the select
-    action fail, so automations can see it and retry.
+    take effect, so the error says "not confirmed" rather than "failed".
+
+    The setting is read straight from the PVS. A coordinator refresh would
+    usually be answered from the cache, or, during a hang, hold up the error
+    while every request of a full poll times out. The PVS can also be slow to
+    show a changed setting, so an old value here is not proof of a failed write.
     """
     _LOGGER.warning(
-        "The PVS did not confirm the %s change to %s. It may not have been applied",
+        "The PVS did not confirm the %s change to %s. It may or may not have been applied",
         what, option,
     )
-    await coordinator.async_request_refresh()
+    try:
+        value = await client.get_var(var)
+    except Exception as e:
+        _LOGGER.debug("Could not read %s after an unconfirmed write: %s", var, e)
+        value = None
+    if value and coordinator.data and coordinator.data.get("battery_config"):
+        # Same dict the coordinator keeps as its last known battery config, so
+        # cycles answered from the cache keep this value too.
+        coordinator.data["battery_config"][var.rsplit("/", 1)[-1]] = value
+        coordinator.async_update_listeners()
     raise HomeAssistantError(
         f"The PVS did not confirm the {what} change to {option}. "
-        "It may not have been applied, check the current value and try again."
+        "It may or may not have been applied, and the PVS can take several "
+        "minutes to show a changed setting."
     )
+
 
 # Battery mode mapping: Friendly name -> API value
 # Labels match SunStrong app modes exactly based on user reports.
@@ -161,14 +176,16 @@ class SunPowerBatteryModeSelect(CoordinatorEntity, SelectEntity):
 
         try:
             confirmed = await self._client.set_var(
-                "/ess/config/dcm/mode_param/control_mode", api_value
+                CONTROL_MODE_VAR, api_value
             )
         except Exception as e:
             _LOGGER.error("❌ Failed to set battery mode to %s: %s", option, e)
             raise
 
         if not confirmed:
-            await _raise_unconfirmed(self.coordinator, "battery mode", option)
+            await _raise_unconfirmed(
+                self.coordinator, self._client, CONTROL_MODE_VAR, "battery mode", option
+            )
 
         _LOGGER.info("Battery mode set to %s successfully", option)
 
@@ -252,7 +269,7 @@ class SunPowerReservePercentageSelect(CoordinatorEntity, SelectEntity):
 
         try:
             confirmed = await self._client.set_var(
-                "/ess/config/dcm/control_param/min_customer_soc",
+                MIN_CUSTOMER_SOC_VAR,
                 f"{percentage_value:.2f}"
             )
         except Exception as e:
@@ -260,7 +277,10 @@ class SunPowerReservePercentageSelect(CoordinatorEntity, SelectEntity):
             raise
 
         if not confirmed:
-            await _raise_unconfirmed(self.coordinator, "battery reserve percentage", option)
+            await _raise_unconfirmed(
+                self.coordinator, self._client, MIN_CUSTOMER_SOC_VAR,
+                "battery reserve percentage", option
+            )
 
         # Warn if setting reserve to 100% (battery will never discharge)
         if percentage_value >= 1.0:

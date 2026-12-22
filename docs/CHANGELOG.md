@@ -3,13 +3,25 @@
 All notable changes to the Enhanced SunPower Home Assistant Integration will be documented in this file.
 
 
+## [v2026.12.4] - 2026-12-22
+
+### Bug Fix: Battery Controls Could Show an Old Value After an Unconfirmed Change
+
+Follow-up to [issue #112](https://github.com/smcneece/ha-esunpower/issues/112). The v2026.12.3 notes said the select re-reads the current value from the PVS after an unconfirmed change. In most cases it didn't: the refresh was answered from the integration's cache, so the old value stayed until the next poll even if the change had been applied. During a PVS data service hang, that refresh could also hold up the error by a couple of minutes.
+
+The changed setting is now read directly from the PVS, and the error comes back sooner. The PVS itself can take several minutes to show a changed setting, so an old value right after the error still doesn't prove the change failed. The error message now says so.
+
+### Bug Fix: Battery Controls Showed Unknown for Several Minutes After a Restart
+
+Reported by @zz1049 in issue #112. After a Home Assistant restart or an integration reload, **Battery Mode** and **Battery Reserve Percentage** could read unknown until the first full poll, about 5 minutes at the default polling interval. The integration starts from its saved data when that is recent, and the battery settings aren't part of it. They're now read from the PVS at startup in that case.
+
 ## [v2026.12.3] - 2026-12-19
 
 ### Bug Fix: Battery Control Changes Now Report When the PVS Doesn't Confirm Them
 
 Reported in [issue #112](https://github.com/smcneece/ha-esunpower/issues/112) by @zz1049. When the PVS didn't confirm a change to **Battery Mode** or **Battery Reserve Percentage**, for example because the request timed out while its data service was hung, the integration still logged the change as "set successfully" and the action finished normally, so automations treated it as sent.
 
-Now an unconfirmed change makes the select action fail with "The PVS did not confirm the ... change", logs a warning, and re-reads the current value from the PVS. The change can still take effect after a timeout, so check the current value before retrying. Changes the PVS confirms work exactly as before.
+Now an unconfirmed change makes the select action fail with "The PVS did not confirm the ... change" and logs a warning. The change can still take effect after a timeout, and the select can keep showing the old value until the next poll, so an old value right after the error doesn't prove the change failed. Changes the PVS confirms work exactly as before.
 
 ## [v2026.12.2] - 2026-12-07
 

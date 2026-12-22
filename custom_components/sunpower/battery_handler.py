@@ -691,6 +691,26 @@ def convert_ess_data(ess_data, data):
     return data
 
 
+CONTROL_MODE_VAR = "/ess/config/dcm/mode_param/control_mode"
+MIN_CUSTOMER_SOC_VAR = "/ess/config/dcm/control_param/min_customer_soc"
+
+
+async def fetch_battery_config(client) -> dict:
+    """Read the battery control settings from the PVS.
+
+    Each setting is left out if the PVS didn't return it, so the result is
+    empty when neither could be read.
+    """
+    config = {}
+    control_mode = await client.get_var(CONTROL_MODE_VAR)
+    if control_mode:
+        config["control_mode"] = control_mode
+    min_soc = await client.get_var(MIN_CUSTOMER_SOC_VAR)
+    if min_soc is not None:
+        config["min_customer_soc"] = min_soc
+    return config
+
+
 def get_battery_configuration(entry, cache):
     """Auto-detect battery configuration from PVS data
 
